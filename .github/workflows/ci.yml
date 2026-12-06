@@ -2,11 +2,17 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: vcp-inspector-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
     strategy:
       matrix:
         node-version: ['22.x', '24.x']
@@ -22,7 +28,8 @@ jobs:
   interop:
     # Blocking cross-repository fixture gate against the sibling mains, which now
     # carry the 2026-09-02 polish.
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
