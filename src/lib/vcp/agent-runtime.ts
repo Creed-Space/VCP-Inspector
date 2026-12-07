@@ -60,10 +60,43 @@ export type AgentRuntimeParseOutcome =
   | { readonly ok: true; readonly artifact: ParsedAgentRuntimeArtifact }
   | { readonly ok: false; readonly error: string };
 
+const MAX_ARTIFACT_BYTES = 65_536;
+const MAX_JSON_DEPTH = 32;
+const MAX_JSON_ITEMS = 8_192;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const ID = /^[a-z][a-z0-9_.:-]{0,255}$/;
 const ARTIFACT_REF =
   /^vcp:artifact:[a-z][a-z0-9-]{0,63}:[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,1024}$/;
+const FORBIDDEN_TEXT_CONTROLS =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
+const encoder = new TextEncoder();
+
+const NULLABLE_DIGEST_FIELDS: ReadonlySet<string> = new Set([
+  "event_envelope.previous_digest",
+]);
+
+const NULLABLE_REF_FIELDS: ReadonlySet<string> = new Set([
+  "decision_receipt.reviewer_ref",
+  "execution_receipt.provider_ref",
+  "execution_receipt.reconcile_ref",
+  "event_envelope.causal_parent_ref",
+]);
+
+const RESOURCE_BUDGET_KEYS = Object.freeze([
+  "wall_time_ms",
+  "tokens",
+  "external_calls",
+  "money_minor",
+  "human_interruptions",
+  "reserve_fraction",
+  "model_calls",
+  "local_compute_ms",
+  "bytes",
+  "sensitive_egress_bytes",
+  "privacy_units",
+  "risk_units",
+  "welfare_load_units",
+] as const);
 
 const ROOT_KEYS: Readonly<Record<AgentRuntimeKind, readonly string[]>> =
   Object.freeze({
@@ -812,17 +845,130 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type JsonScanFrame =
+  | { kind: "object"; keys: Set<string>; expectingKey: boolean }
+  | { kind: "array" };
+
+function scanStrictJson(input: string): string | null {
+  const stack: JsonScanFrame[] = [];
+  let items = 0;
+  let index = 0;
+  while (index < input.length) {
+    const ch = input[index];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      index += 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (stack.length >= MAX_JSON_DEPTH) {
+        return `Agent Runtime artifact exceeds maximum JSON depth ${MAX_JSON_DEPTH}.`;
+      }
+      stack.push(
+        ch === "{"
+          ? { kind: "object", keys: new Set<string>(), expectingKey: true }
+          : { kind: "array" },
+      );
+      index += 1;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      stack.pop();
+      index += 1;
+      continue;
+    }
+    if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.kind === "object") top.expectingKey = true;
+      index += 1;
+      continue;
+    }
+    if (ch === ":") {
+      const top = stack[stack.length - 1];
+      if (top?.kind === "object") top.expectingKey = false;
+      index += 1;
+      continue;
+    }
+    items += 1;
+    if (items > MAX_JSON_ITEMS) {
+      return "Agent Runtime artifact contains too many JSON items.";
+    }
+    if (ch === '"') {
+      const start = index;
+      index += 1;
+      while (input[index] !== '"') {
+        index += input[index] === "\\" ? 2 : 1;
+      }
+      index += 1;
+      const decoded = JSON.parse(input.slice(start, index)) as string;
+      if (FORBIDDEN_TEXT_CONTROLS.test(decoded)) {
+        return "Agent Runtime artifact contains forbidden control or bidirectional override characters.";
+      }
+      const top = stack[stack.length - 1];
+      if (top?.kind === "object" && top.expectingKey) {
+        if (decoded === "__proto__") {
+          return "Reserved key is forbidden: __proto__.";
+        }
+        if (top.keys.has(decoded)) {
+          return `Duplicate JSON key is forbidden: ${decoded}.`;
+        }
+        top.keys.add(decoded);
+      }
+      continue;
+    }
+    const start = index;
+    while (
+      index < input.length &&
+      !" \t\n\r,}]".includes(input[index])
+    ) {
+      index += 1;
+    }
+    const token = input.slice(start, index);
+    if (
+      token !== "true" &&
+      token !== "false" &&
+      token !== "null" &&
+      !Number.isFinite(Number(token))
+    ) {
+      return "Agent Runtime artifact numbers must be finite.";
+    }
+  }
+  return null;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 function stringArray(value: unknown): readonly string[] | null {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+  if (
+    !Array.isArray(value) ||
+    value.some((item) => typeof item !== "string" || item.length === 0)
+  )
     return null;
   return Object.freeze([...value]);
+}
+
+function uniqueStringArray(
+  value: unknown,
+  field: string,
+): string | null {
+  const arr = stringArray(value);
+  if (!arr) return `${field} must be an array of non-empty strings.`;
+  if (new Set(arr).size !== arr.length) {
+    return `${field} must contain unique items.`;
+  }
+  return null;
 }
 
 function exactKeys(
   value: Record<string, unknown>,
   allowed: readonly string[],
 ): string | null {
-  const missing = allowed.find((key) => !(key in value));
+  const missing = allowed.find((key) => !Object.hasOwn(value, key));
   if (missing) return `Missing required field: ${missing}.`;
   const unknown = Object.keys(value).find((key) => !allowed.includes(key));
   return unknown ? `Unknown field is forbidden: ${unknown}.` : null;
@@ -844,6 +990,58 @@ function requiredStringArray(value: unknown, field: string): string | null {
   return stringArray(value) ? null : `${field} must be an array of strings.`;
 }
 
+function validateSafeNext(value: unknown): string | null {
+  if (!Array.isArray(value)) return "safe_next must be an array.";
+  for (const item of value) {
+    if (typeof item === "string") {
+      if (item.length === 0) return "safe_next entries must be non-empty.";
+      continue;
+    }
+    if (!isRecord(item)) {
+      return "safe_next entries must be strings or safe_transition objects.";
+    }
+    if (requiredString(item.operation, "safe_next.operation", ID)) {
+      return "safe_next.operation must be a valid identifier.";
+    }
+    if (
+      item.target_ref !== undefined &&
+      item.target_ref !== null &&
+      requiredString(item.target_ref, "safe_next.target_ref", ARTIFACT_REF)
+    ) {
+      return "safe_next.target_ref has an invalid format.";
+    }
+  }
+  return null;
+}
+
+function validateBudgetObject(budget: unknown, label: string): string | null {
+  if (!isRecord(budget)) return `${label} must be an object.`;
+  const budgetError = exactKeys(
+    budget,
+    RESOURCE_BUDGET_KEYS.filter(
+      (key) => key === "reserve_fraction" || Object.hasOwn(budget, key),
+    ),
+  );
+  if (budgetError) return `${label}: ${budgetError}`;
+  const reserve = budget.reserve_fraction;
+  if (
+    typeof reserve !== "number" ||
+    !Number.isFinite(reserve) ||
+    reserve < 0 ||
+    reserve > 1
+  ) {
+    return `${label}.reserve_fraction must be a number from 0 through 1.`;
+  }
+  for (const key of RESOURCE_BUDGET_KEYS) {
+    if (key === "reserve_fraction" || !Object.hasOwn(budget, key)) continue;
+    const val = budget[key];
+    if (val !== null && (typeof val !== "number" || !Number.isInteger(val) || val < 0)) {
+      return `${label}.${key} must be a non-negative integer or null.`;
+    }
+  }
+  return null;
+}
+
 function validateCommon(
   document: Record<string, unknown>,
 ): AgentRuntimeKind | string {
@@ -853,7 +1051,9 @@ function validateCommon(
   if (document.version !== AGENT_RUNTIME_VERSION)
     return "Unsupported Agent Runtime artifact version.";
   const kind = document.kind as AgentRuntimeKind;
-  const missing = REQUIRED_KEYS[kind].find((key) => !(key in document));
+  const missing = REQUIRED_KEYS[kind].find(
+    (key) => !Object.hasOwn(document, key),
+  );
   if (missing) return "Missing required field: " + missing + ".";
   const unknown = Object.keys(document).find(
     (key) => !ROOT_KEYS[kind].includes(key),
@@ -875,7 +1075,7 @@ function validateAgentResult(document: Record<string, unknown>): string | null {
       "as_of",
       "cursor",
       "dependency_digest",
-    ].filter((key) => key !== "cursor" || key in meta),
+    ].filter((key) => key !== "cursor" || Object.hasOwn(meta, key)),
   );
   if (metaError) return `meta: ${metaError}`;
   if (
@@ -903,7 +1103,19 @@ function validateAgentResult(document: Record<string, unknown>): string | null {
   ) {
     return "assurance.checks must be a non-empty array.";
   }
-  return requiredStringArray(document.evidence_refs, "evidence_refs");
+  for (const check of document.assurance.checks) {
+    if (
+      !isRecord(check) ||
+      requiredString(check.axis, "assurance.checks.axis") ||
+      requiredString(check.status, "assurance.checks.status")
+    ) {
+      return "assurance.checks entries must be objects with non-empty axis and status.";
+    }
+  }
+  return (
+    validateSafeNext(document.safe_next) ??
+    uniqueStringArray(document.evidence_refs, "evidence_refs")
+  );
 }
 
 function validateSituation(document: Record<string, unknown>): string | null {
@@ -931,20 +1143,7 @@ function validateSituation(document: Record<string, unknown>): string | null {
     const error = requiredStringArray(document[field], field);
     if (error) return error;
   }
-  if (!isRecord(document.budget)) return "budget must be an object.";
-  const budget = document.budget;
-  const budgetError = exactKeys(
-    budget,
-    [
-      "wall_time_ms",
-      "tokens",
-      "external_calls",
-      "money_minor",
-      "human_interruptions",
-      "reserve_fraction",
-    ].filter((key) => key === "reserve_fraction" || key in budget),
-  );
-  return budgetError ? `budget: ${budgetError}` : null;
+  return validateBudgetObject(document.budget, "budget");
 }
 
 function validateDescriptor(document: Record<string, unknown>): string | null {
@@ -1005,32 +1204,43 @@ function validateAffordance(document: Record<string, unknown>): string | null {
     const error = requiredStringArray(document[field], field);
     if (error) return error;
   }
-  return isRecord(document.cost) && Array.isArray(document.safe_next)
-    ? null
-    : "cost must be an object and safe_next must be an array.";
+  if (!isRecord(document.cost)) return "cost must be an object.";
+  return validateSafeNext(document.safe_next);
 }
 
-function validateGeneric(document: Record<string, unknown>): string | null {
+function validateGeneric(
+  kind: AgentRuntimeKind,
+  document: Record<string, unknown>,
+): string | null {
   for (const [field, value] of Object.entries(document)) {
-    if ((field === "digest" || field.endsWith("_digest")) && value !== null) {
+    const qualified = `${kind}.${field}`;
+    if (field.endsWith("_id")) {
+      const error = requiredString(value, field, ID);
+      if (error) return error;
+    }
+    if (field === "digest" || field.endsWith("_digest")) {
+      if (value === null && NULLABLE_DIGEST_FIELDS.has(qualified)) continue;
       const error = requiredString(value, field, DIGEST);
       if (error) return error;
     }
     if (field.endsWith("_refs")) {
-      const error = requiredStringArray(value, field);
+      const error = uniqueStringArray(value, field);
       if (error) return error;
     }
-    if (field.endsWith("_ref") && value !== null) {
+    if (field.endsWith("_ref")) {
+      if (value === null && NULLABLE_REF_FIELDS.has(qualified)) continue;
       const error = requiredString(value, field, ARTIFACT_REF);
       if (error) return error;
     }
   }
-  if (document.kind === "authority_grant_ref" && document.single_use !== true) {
+  if (kind === "authority_grant_ref" && document.single_use !== true) {
     return "single_use must be true.";
   }
   if (
-    document.kind === "event_envelope" &&
-    (!Number.isInteger(document.sequence) || Number(document.sequence) < 0)
+    kind === "event_envelope" &&
+    (typeof document.sequence !== "number" ||
+      !Number.isInteger(document.sequence) ||
+      document.sequence < 0)
   ) {
     return "sequence must be a non-negative integer.";
   }
@@ -1095,14 +1305,14 @@ function collectRefs(document: Record<string, unknown>): readonly string[] {
 
 function collectSafeNext(document: Record<string, unknown>): readonly string[] {
   if (!Array.isArray(document.safe_next)) return Object.freeze([]);
-  const values = document.safe_next.map((value) => {
-    if (typeof value === "string") return value;
-    if (isRecord(value))
-      return String(
-        value.operation ?? value.label ?? value.target_ref ?? "inspect",
-      );
-    return "inspect";
-  });
+  const values: string[] = [];
+  for (const value of document.safe_next) {
+    if (typeof value === "string" && value.length > 0) {
+      values.push(value);
+    } else if (isRecord(value) && typeof value.operation === "string" && value.operation.length > 0) {
+      values.push(value.operation);
+    }
+  }
   return Object.freeze([...new Set(values)]);
 }
 
@@ -1121,17 +1331,24 @@ function assuranceView(
     isRecord(document.assurance) &&
     Array.isArray(document.assurance.checks)
   ) {
-    for (const check of document.assurance.checks) {
-      if (!isRecord(check)) continue;
-      const state = String(check.status ?? "unknown");
+    for (const check of document.assurance.checks as Record<string, unknown>[]) {
+      const state = String(check.status);
+      const summaryText =
+        typeof check.summary === "string" && check.summary.length > 0
+          ? check.summary
+          : typeof check.detail === "string" && check.detail.length > 0
+            ? check.detail
+            : "No detail supplied.";
       axes.push({
-        axis: String(check.axis ?? "unspecified"),
+        axis: String(check.axis),
         status: ["verified", "passed", "current"].includes(state)
           ? "passed"
           : ["failed", "denied", "conflicting"].includes(state)
             ? "failed"
-            : "unknown",
-        detail: String(check.detail ?? "No detail supplied."),
+            : state === "not_applicable"
+              ? "not_applicable"
+              : "unknown",
+        detail: summaryText,
       });
     }
   } else {
@@ -1215,14 +1432,29 @@ function summarize(
     lineageRefs: collectRefs(document),
     safeNext: collectSafeNext(document),
     assurance: assuranceView(kind, document),
-    raw: Object.freeze({ ...document }),
+    raw: deepFreeze(structuredClone(document)),
   });
 }
 
 /** Parse one JSON artifact. Full conformance remains defined by the normative JSON Schema. */
 export function parseAgentRuntimeArtifact(
-  input: string,
+  input: unknown,
 ): AgentRuntimeParseOutcome {
+  if (typeof input !== "string") {
+    return Object.freeze({
+      ok: false,
+      error: "Agent Runtime artifact input must be a string.",
+    });
+  }
+  if (
+    input.length > MAX_ARTIFACT_BYTES ||
+    encoder.encode(input).byteLength > MAX_ARTIFACT_BYTES
+  ) {
+    return Object.freeze({
+      ok: false,
+      error: "Agent Runtime artifact exceeds the 64 KiB limit.",
+    });
+  }
   let document: unknown;
   try {
     document = JSON.parse(input);
@@ -1232,6 +1464,8 @@ export function parseAgentRuntimeArtifact(
       error: "Invalid JSON Agent Runtime artifact.",
     });
   }
+  const scanError = scanStrictJson(input);
+  if (scanError) return Object.freeze({ ok: false, error: scanError });
   if (!isRecord(document))
     return Object.freeze({
       ok: false,
@@ -1254,7 +1488,7 @@ export function parseAgentRuntimeArtifact(
     affordance: validateAffordance,
   };
   const error =
-    validateGeneric(document) ?? validators[kind]?.(document) ?? null;
+    validateGeneric(kind, document) ?? validators[kind]?.(document) ?? null;
   return error
     ? Object.freeze({ ok: false, error })
     : Object.freeze({ ok: true, artifact: summarize(kind, document) });

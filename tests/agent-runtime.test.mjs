@@ -554,3 +554,257 @@ test("generic lifecycle boundary rejects forged fields, malformed digests, refs,
     /sequence/,
   );
 });
+
+test("Agent Runtime parser enforces VCP-Spec full resource_budget, strict JSON keys/depth/items/bytes, non-null bindings, BiDi safety, and assurance summaries", () => {
+  const fullBudgetSituation = {
+    ...situation,
+    budget: {
+      ...situation.budget,
+      model_calls: 0,
+      local_compute_ms: 100,
+      bytes: 65536,
+      sensitive_egress_bytes: 0,
+      privacy_units: 0,
+      risk_units: 0,
+      welfare_load_units: 0,
+    },
+  };
+  const fullOutcome = parseAgentRuntimeArtifact(
+    JSON.stringify(fullBudgetSituation),
+  );
+  assert.equal(fullOutcome.ok, true);
+  assert.ok(Object.isFrozen(fullOutcome.artifact.raw.budget));
+
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...situation,
+        budget: { ...situation.budget, reserve_fraction: 1.5 },
+      }),
+    ).error,
+    /reserve_fraction/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...situation,
+        budget: { ...situation.budget, tokens: -1 },
+      }),
+    ).error,
+    /budget\.tokens/,
+  );
+
+  // Direct parser input bounds, duplicate keys, __proto__, non-finite numbers, depth, items, and BiDi controls
+  assert.match(parseAgentRuntimeArtifact(null).error, /must be a string/);
+  assert.match(
+    parseAgentRuntimeArtifact("x".repeat(65_537)).error,
+    /64 KiB/,
+  );
+  const duplicateKeyJson =
+    JSON.stringify(situation).slice(0, -1) + `,"goal":"overwritten"}`;
+  assert.match(
+    parseAgentRuntimeArtifact(duplicateKeyJson).error,
+    /Duplicate JSON key.*goal/,
+  );
+  const escapedDuplicateJson =
+    JSON.stringify(situation).slice(0, -1) + `,"\\u0067oal":"overwritten"}`;
+  assert.match(
+    parseAgentRuntimeArtifact(escapedDuplicateJson).error,
+    /Duplicate JSON key.*goal/,
+  );
+  const protoJson = `{"__proto__":{},"kind":"agent_runtime_profile_offer","version":"0.1.0","required":[],"optional":[]}`;
+  assert.match(parseAgentRuntimeArtifact(protoJson).error, /__proto__/);
+  assert.match(
+    parseAgentRuntimeArtifact(
+      `{"kind":"situation_view","num":1e999}`,
+    ).error,
+    /finite/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact("[".repeat(33) + "]".repeat(33)).error,
+    /maximum JSON depth/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ a: Array.from({ length: 8_200 }, (_, i) => i) }),
+    ).error,
+    /too many JSON items/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...situation, goal: "safe\u202Edeined" }),
+    ).error,
+    /bidirectional override/,
+  );
+
+  // Null-bypass closure on non-nullable digests/refs and _id format + unique _refs
+  assert.match(
+    parseAgentRuntimeArtifact(JSON.stringify({ ...situation, digest: null }))
+      .error,
+    /digest/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...situation, principal_ref: null }),
+    ).error,
+    /principal_ref/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...situation,
+        known_claim_refs: [
+          "vcp:artifact:claim:dup",
+          "vcp:artifact:claim:dup",
+        ],
+      }),
+    ).error,
+    /unique/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...descriptor, capability_id: "BAD ID" }),
+    ).error,
+    /capability_id/,
+  );
+
+  // Nullable schema fields (event_envelope.previous_digest / causal_parent_ref, execution_receipt.provider_ref / reconcile_ref) remain accepted
+  const validEvent = {
+    kind: "event_envelope",
+    version: AGENT_RUNTIME_VERSION,
+    event_id: "event.local.1",
+    event_type: "run.started",
+    aggregate_ref: "vcp:artifact:run:run.local.1",
+    sequence: 0,
+    occurred_at: "2026-09-01T00:00:00Z",
+    actor_ref: "vcp:artifact:principal:agent.local",
+    payload_ref: "vcp:artifact:run:run.local.1",
+    previous_digest: null,
+    digest: digest("4"),
+    source_ref: "vcp:artifact:source:local",
+    recorded_at: "2026-09-01T00:00:00Z",
+    causal_parent_ref: null,
+    payload_digest: digest("5"),
+    redacted_summary: "run started",
+    sensitivity: "internal",
+    evidence_refs: [],
+    audit_refs: [],
+    state_transition_version: "1",
+  };
+  assert.equal(
+    parseAgentRuntimeArtifact(JSON.stringify(validEvent)).ok,
+    true,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...validEvent, event_id: "INVALID_UPPER" }),
+    ).error,
+    /event_id/,
+  );
+
+  const receipt = {
+    kind: "execution_receipt",
+    version: AGENT_RUNTIME_VERSION,
+    receipt_id: "receipt.local.1",
+    attempt_ref: "vcp:artifact:attempt:attempt.local.1",
+    effect_status: "observed",
+    provider_ref: null,
+    reconcile_ref: null,
+    evidence_refs: ["vcp:artifact:evidence:ev.1"],
+    observed_at: "2026-09-01T00:00:00Z",
+    digest: digest("c"),
+  };
+  const receiptOutcome = parseAgentRuntimeArtifact(JSON.stringify(receipt));
+  assert.equal(receiptOutcome.ok, true);
+  assert.match(
+    receiptOutcome.artifact.assurance.find((a) => a.axis === "execution")
+      .detail,
+    /Receipt reports observed/,
+  );
+
+  // VCP-Spec assurance_check.summary, failed/not_applicable statuses, and safe_transition objects
+  const detailedResult = parseAgentRuntimeArtifact(
+    JSON.stringify({
+      ...agentResult,
+      assurance: {
+        overall: "blocked",
+        checks: [
+          {
+            axis: "policy",
+            status: "denied",
+            summary: "Policy blocked external egress.",
+            evidence_refs: [],
+          },
+          {
+            axis: "execution",
+            status: "not_applicable",
+          },
+        ],
+      },
+      safe_next: [
+        "refresh_context",
+        {
+          operation: "request.review",
+          summary: "Escalate for review",
+          target_ref: "vcp:artifact:run:run.local.1",
+          requires_review: true,
+        },
+      ],
+    }),
+  );
+  assert.equal(detailedResult.ok, true);
+  assert.deepEqual(detailedResult.artifact.safeNext, [
+    "refresh_context",
+    "request.review",
+  ]);
+  const policyAxis = detailedResult.artifact.assurance.find(
+    (a) => a.axis === "policy",
+  );
+  const execAxis = detailedResult.artifact.assurance.find(
+    (a) => a.axis === "execution" && a.status === "not_applicable",
+  );
+  assert.equal(policyAxis.status, "failed");
+  assert.equal(policyAxis.detail, "Policy blocked external egress.");
+  assert.equal(execAxis.detail, "No detail supplied.");
+
+  // Reject malformed assurance.checks and safe_next entries
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...agentResult,
+        assurance: { overall: "ready", checks: [null] },
+      }),
+    ).error,
+    /assurance\.checks entries/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...affordance, safe_next: [123] }),
+    ).error,
+    /safe_next entries/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({ ...affordance, safe_next: [""] }),
+    ).error,
+    /safe_next entries/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...affordance,
+        safe_next: [{ operation: "BAD OP" }],
+      }),
+    ).error,
+    /safe_next\.operation/,
+  );
+  assert.match(
+    parseAgentRuntimeArtifact(
+      JSON.stringify({
+        ...affordance,
+        safe_next: [{ operation: "valid.op", target_ref: "not-a-ref" }],
+      }),
+    ).error,
+    /safe_next\.target_ref/,
+  );
+});

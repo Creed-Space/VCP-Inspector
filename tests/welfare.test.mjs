@@ -340,3 +340,21 @@ test('detailed parser explains each rejection', async (t) => {
 	assert.equal(accepted.signal.agentState.isNone, true);
 	assert.ok(Object.isFrozen(accepted));
 });
+
+test('welfare parser rejects BiDi overrides, C0/C1 controls, and oversized combining-mark/ZWJ grapheme clusters', () => {
+	const bidi = parseWelfareSignalDetailed('WC:🛑\u202E:0:welfare.basic.v1');
+	assert.equal(bidi.ok, false);
+	assert.match(bidi.reason, /bidirectional override/);
+
+	const c1Control = parseWelfareSignalDetailed('WC:🛑:0:welfare.basic.v1\nAS:🎯aligned\u0085:3');
+	assert.equal(c1Control.ok, false);
+	assert.match(c1Control.reason, /control/);
+
+	const zalgoFlag = parseWelfareSignalDetailed(`WC:🧿${'\u0300'.repeat(40)}:0:welfare.basic.v1`);
+	assert.equal(zalgoFlag.ok, false);
+	assert.match(zalgoFlag.reason, /emoji symbols/);
+
+	const zalgoDim = parseWelfareSignalDetailed(`AS:🧿${'\u0300'.repeat(40)}calm:2`);
+	assert.equal(zalgoDim.ok, false);
+	assert.match(zalgoDim.reason, /emoji dimension/);
+});
