@@ -140,9 +140,11 @@ const CORE_DIMENSIONS = withAliases(CORE_DIMENSION_LIST);
 const ALL_DIMENSIONS = withAliases([...CORE_DIMENSION_LIST, ...EXTENDED_DIMENSION_LIST]);
 const MAX_WIRE_BYTES = 65_536;
 const MAX_WELFARE_ITEMS = 256;
+const MAX_EMOJI_CLUSTER_LENGTH = 32;
 const EXTENDED_SCHEMA_REF = 'welfare.vcp-e.v1';
 const VALUE_PATTERN = /^[a-z][a-z_]*$/;
 const EMOJI_GRAPHEME = /(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|\u20E3)/u;
+const FORBIDDEN_WELFARE_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const encoder = new TextEncoder();
 
@@ -156,7 +158,7 @@ function knownDimensions(schemaRef: string | null): Readonly<Record<string, Welf
 
 function nextEmoji(text: string): string | null {
 	const first = graphemeSegmenter.segment(text)[Symbol.iterator]().next().value?.segment;
-	return first && EMOJI_GRAPHEME.test(first) ? first : null;
+	return first && first.length <= MAX_EMOJI_CLUSTER_LENGTH && EMOJI_GRAPHEME.test(first) ? first : null;
 }
 
 type FlagsResult =
@@ -263,6 +265,9 @@ export function parseWelfareSignalDetailed(token: unknown): WelfareParseResult {
 	if (!token) return rejected('Welfare snapshot cannot be empty');
 	if (token.length > MAX_WIRE_BYTES || encoder.encode(token).byteLength > MAX_WIRE_BYTES) {
 		return rejected('Welfare snapshot exceeds the 64 KiB wire limit');
+	}
+	if (FORBIDDEN_WELFARE_CONTROLS.test(token)) {
+		return rejected('Welfare snapshot contains forbidden control or bidirectional override characters');
 	}
 	const normalized = token.replace(/\r\n?/g, '\n');
 	const lines = normalized.split('\n');
