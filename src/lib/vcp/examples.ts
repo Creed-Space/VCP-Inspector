@@ -230,7 +230,7 @@ export const EXAMPLES: readonly Example[] = Object.freeze([
 		label: 'Self-declared minimal context',
 		value: 'WC:🛑:0:welfare.basic.v1\nAS:🎯uncertain:3|⚡moderate:3|💡neutral:3|🌡️mild:2',
 		type: 'welfare',
-		description: 'Self-declared (attestation 0) context granting only right of refusal — the counterparty side of the spec\'s welfare-mismatch example'
+		description: 'Self-declared (attestation 0) context granting only right of refusal: the counterparty side of the spec\'s welfare-mismatch example'
 	}),
 	Object.freeze({
 		label: 'Embodied welfare context',
