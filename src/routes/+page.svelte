@@ -157,6 +157,12 @@
 		{#if activeTab === 'decode'}
 			<div class="tab-content" role="tabpanel" id="panel-decode" aria-labelledby="tab-decode">
 				<div>
+					<p class="field-label">
+						Try decoding <code>N5+E+F</code>. The Nanny persona has adherence level 5,
+						with <code>E</code> for Education and <code>F</code> for Family.
+						See the <a href="https://valuecontextprotocol.org/docs/csm1-specification/">CSM-1 specification</a>
+						for the full list of codes.
+					</p>
 					<label for="decode-input" class="field-label">
 						Paste a UVC token (VCP/I) or URI, CSM-1 code (NANO, MICRO, or COMPACT), WC/AS welfare
 						snapshot, or Agent Runtime JSON artifact
