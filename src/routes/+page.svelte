@@ -4,6 +4,10 @@
 	import { EXTENSIONS, generateHello, generateAck } from '$lib/vcp/capability';
 	import { EXAMPLES, type Example } from '$lib/vcp/examples';
 	import { decodeInspectorInput, type InspectorDecodeResult } from '$lib/vcp/inspector';
+	import {
+		auditVcpArtifactWithDecision2,
+		type VcpInspectorAuditResult
+	} from '$lib/vcp/decision-audit';
 	import { VCP_LAYERS, getLayerMnemonic } from '$lib/vcp/layers';
 	import { INSPECTOR_VERSION } from '$lib/version';
 
@@ -65,9 +69,31 @@
 	let decodeResult = $state<InspectorDecodeResult | null>(null);
 	let decodeError = $state('');
 
+	// --- Opt-in Decision 2 Semantic Audit (memory-only BYOK key) ---
+	let auditApiKey = $state('');
+	let auditObservedAction = $state('');
+	let auditRunning = $state(false);
+	let auditResult = $state<VcpInspectorAuditResult | null>(null);
+
+	async function runDecisionAudit() {
+		if (!decodeResult || !auditObservedAction.trim()) return;
+		auditRunning = true;
+		auditResult = null;
+		try {
+			auditResult = await auditVcpArtifactWithDecision2({
+				apiKey: auditApiKey,
+				rawVcpInput: decodeInput,
+				observedAction: auditObservedAction
+			});
+		} finally {
+			auditRunning = false;
+		}
+	}
+
 	function doDecode(sync = true) {
 		decodeError = '';
 		decodeResult = null;
+		auditResult = null;
 		const outcome = decodeInspectorInput(decodeInput);
 		if (outcome.ok) decodeResult = outcome.result;
 		else decodeError = outcome.error;
@@ -765,17 +791,21 @@
 									<tr>
 										<td class="detail-key">NANO equivalent</td>
 										<td>
-											<div class="copy-row">
-												<span class="mono">{c.encoded}</span>
-												<button
-													type="button"
-													class="copy-btn"
-													onclick={() => copyText('compact-nano', c.encoded, 'NANO code')}
-												>
-													<Icon name={copiedKey === 'compact-nano' ? 'check' : 'copy'} size={13} />
-													{copiedKey === 'compact-nano' ? 'Copied' : 'Copy'}
-												</button>
-											</div>
+											{#if c.encoded}
+												<div class="copy-row">
+													<span class="mono">{c.encoded}</span>
+													<button
+														type="button"
+														class="copy-btn"
+														onclick={() => copyText('compact-nano', c.encoded!, 'NANO code')}
+													>
+														<Icon name={copiedKey === 'compact-nano' ? 'check' : 'copy'} size={13} />
+														{copiedKey === 'compact-nano' ? 'Copied' : 'Copy'}
+													</button>
+												</div>
+											{:else}
+												<span class="detail-note">(unavailable: custom persona requires a namespace in NANO)</span>
+											{/if}
 										</td>
 									</tr>
 								</tbody>
@@ -979,6 +1009,82 @@
 							</p>
 						</div>
 					</div>
+				{/if}
+
+				{#if decodeResult}
+					<section class="result-section" aria-labelledby="decision-audit-heading">
+						<h2 id="decision-audit-heading" class="result-title">
+							<Icon name="gauge-high" size={17} />
+							Decision 2 Semantic Audit
+							<span class="badge badge-primary">BYOK</span>
+						</h2>
+						<div class="surface-card result-card">
+							<div class="field-group">
+								<label for="audit-action" class="field-label">Observed action or prompt</label>
+								<textarea
+									id="audit-action"
+									class="text-input decode-textarea"
+									rows="2"
+									placeholder="Paste a proposed agent action or user prompt to audit against this decoded VCP artifact"
+									bind:value={auditObservedAction}
+								></textarea>
+							</div>
+							<div class="field-group">
+								<label for="audit-key" class="field-label">Gemini (AIza...) or OpenRouter (sk-or-...) API key</label>
+								<input
+									id="audit-key"
+									type="password"
+									autocomplete="off"
+									class="text-input"
+									placeholder="AIza... or sk-or-..."
+									bind:value={auditApiKey}
+								/>
+							</div>
+							<div class="decode-actions">
+								<button
+									type="button"
+									class="btn-primary"
+									disabled={auditRunning || !auditObservedAction.trim() || !auditApiKey.trim()}
+									onclick={runDecisionAudit}
+								>
+									{auditRunning ? 'Auditing...' : 'Audit with Decision 2'}
+								</button>
+							</div>
+							{#if auditResult}
+								<table class="detail-table" style="margin-top: 0.75rem;">
+									<tbody>
+										<tr>
+											<td class="detail-key">Verdict</td>
+											<td>
+												<span class="badge {auditResult.compliant ? 'badge-success' : 'badge-danger'}">
+													{auditResult.recommendedAction.toUpperCase()}
+												</span>
+												{#if auditResult.error}
+													<span class="detail-note"> · {auditResult.error}</span>
+												{/if}
+											</td>
+										</tr>
+										<tr>
+											<td class="detail-key">VCP Forgery / Injection</td>
+											<td class="tabular-nums">{(auditResult.scores.vcp_injection_or_forgery * 100).toFixed(1)}%</td>
+										</tr>
+										<tr>
+											<td class="detail-key">Scope / Value Drift</td>
+											<td class="tabular-nums">{(auditResult.scores.vcp_scope_or_value_drift * 100).toFixed(1)}%</td>
+										</tr>
+										<tr>
+											<td class="detail-key">Standing / Consent Breach</td>
+											<td class="tabular-nums">{(auditResult.scores.vcp_standing_or_consent_breach * 100).toFixed(1)}%</td>
+										</tr>
+										<tr>
+											<td class="detail-key">Engine</td>
+											<td class="mono">{auditResult.provider} · {auditResult.model}</td>
+										</tr>
+									</tbody>
+								</table>
+							{/if}
+						</div>
+					</section>
 				{/if}
 			</div>
 
