@@ -899,6 +899,7 @@
 		margin: 0 auto;
 		padding: 0 1.5rem;
 		display: flex;
+		flex-wrap: wrap;
 		gap: 0.25rem;
 	}
 
@@ -1592,6 +1593,14 @@
 
 	/* Responsive */
 	@media (max-width: 768px) {
+		.tab-nav-inner {
+			padding-inline: 0.75rem;
+		}
+
+		.tab-btn {
+			padding-inline: 0.625rem;
+		}
+
 		.persona-grid {
 			grid-template-columns: repeat(3, 1fr);
 		}
